@@ -1,0 +1,7 @@
+sync_data.db
+*.db
+__pycache__
+.venv
+.env
+*.h5
+*.keras
