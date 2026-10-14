@@ -2,6 +2,7 @@ import os
 import sqlite3
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 import cv2
@@ -13,13 +14,20 @@ from fastapi.responses import JSONResponse
 app = FastAPI()
 
 API_KEY = os.environ.get("DR_BACKEND_API_KEY")
-DB_PATH = "sync_data.db"
-MODEL_PATH = "model/dr_5class_v1_qwk0.80.keras"
+
+# Absolute paths anchored to this file, so the server works no matter
+# which directory uvicorn is launched from.
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "sync_data.db"
+MODEL_PATH = BASE_DIR / "model" / "dr_5class_v1_qwk0.80.keras"
 MODEL_VERSION = "v1-qwk0.80"
 CLASS_NAMES = ["No DR", "Mild", "Moderate", "Severe", "Proliferative"]
 
+# Record types the phone is allowed to sync (matches the app's 4 tables).
+ALLOWED_RECORD_TYPES = ("patient", "visit", "image", "diagnosis")
+
 # ---------- Startup: load model once ----------
-model = tf.keras.models.load_model(MODEL_PATH)
+model = tf.keras.models.load_model(str(MODEL_PATH))
 
 
 # ---------- API key check ----------
@@ -59,13 +67,42 @@ def health():
 @app.get("/model-info")
 def model_info(x_api_key: Optional[str] = Header(None)):
     check_api_key(x_api_key)
-    return {"model_file": MODEL_PATH, "version": MODEL_VERSION}
+    # Report the path relative to the project, not the server's absolute path.
+    return {
+        "model_file": MODEL_PATH.relative_to(BASE_DIR).as_posix(),
+        "version": MODEL_VERSION,
+    }
 
 
 # ---------- Sync ----------
+def validate_sync_records(records: list[dict]) -> None:
+    """Reject the whole batch with a 422 if any record is malformed, before
+    anything is written (so a bad batch never leaves partial data behind)."""
+    errors = []
+    for i, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            errors.append({"index": i, "field": "(record)", "error": "must be a JSON object"})
+            continue
+        if rec.get("record_type") not in ALLOWED_RECORD_TYPES:
+            errors.append({
+                "index": i,
+                "field": "record_type",
+                "error": f"must be one of {list(ALLOWED_RECORD_TYPES)}",
+                "received": str(rec.get("record_type"))[:50],
+            })
+        rid = rec.get("record_id")
+        if not isinstance(rid, int) or isinstance(rid, bool):
+            errors.append({"index": i, "field": "record_id", "error": "must be an integer"})
+        if not isinstance(rec.get("payload"), dict):
+            errors.append({"index": i, "field": "payload", "error": "must be a JSON object"})
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
+
+
 @app.post("/sync")
 def sync_records(records: list[dict], x_api_key: Optional[str] = Header(None)):
     check_api_key(x_api_key)
+    validate_sync_records(records)
     conn = sqlite3.connect(DB_PATH)
     inserted, updated = 0, 0
     now = datetime.now(timezone.utc).isoformat()
