@@ -1,4 +1,5 @@
 import io
+import logging
 import os
 import sqlite3
 import json
@@ -16,6 +17,9 @@ from fastapi.responses import JSONResponse
 from PIL import Image
 
 app = FastAPI()
+
+# uvicorn configures this logger at INFO, so these lines reach the host's logs.
+_log = logging.getLogger("uvicorn.error")
 
 API_KEY = os.environ.get("DR_BACKEND_API_KEY")
 
@@ -204,9 +208,44 @@ async def reject_oversized_predict(request, call_next):
     return await call_next(request)
 
 
-def validate_upload(image_bytes: bytes) -> None:
+def read_proc_memory_mb(status_path: str = "/proc/self/status"):
+    """Return (current_rss_mb, peak_rss_mb) from VmRSS / VmHWM, or None when
+    the file is missing (Windows) or does not contain both fields."""
+    try:
+        with open(status_path, encoding="ascii", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    kib = {}
+    for line in text.splitlines():
+        key, _, rest = line.partition(":")
+        if key in ("VmRSS", "VmHWM"):
+            parts = rest.split()
+            if len(parts) >= 1 and parts[0].isdigit():
+                kib[key] = int(parts[0])
+    if "VmRSS" not in kib or "VmHWM" not in kib:
+        return None
+    return kib["VmRSS"] / 1024.0, kib["VmHWM"] / 1024.0
+
+
+def log_predict_memory(pixels: int, status_path: str = "/proc/self/status") -> None:
+    """One log line per successful /predict: image size in megapixels and the
+    process's current and peak resident memory. Carries no filename, image
+    content, key or patient data. Never raises."""
+    try:
+        mem = read_proc_memory_mb(status_path)
+        if mem is None:
+            return
+        rss_mb, peak_mb = mem
+        _log.info("predict_mem mp=%.2f rss_mb=%.1f peak_mb=%.1f", pixels / 1e6, rss_mb, peak_mb)
+    except Exception:
+        pass
+
+
+def validate_upload(image_bytes: bytes) -> int:
     """Cheap checks that run before any decoding or preprocessing: size in
-    bytes, then the pixel count read from the image header only."""
+    bytes, then the pixel count read from the image header only. Returns the
+    pixel count."""
     if len(image_bytes) > MAX_UPLOAD_BYTES:
         raise HTTPException(
             status_code=413,
@@ -226,6 +265,7 @@ def validate_upload(image_bytes: bytes) -> None:
             status_code=413,
             detail=f"Image too large: {width}x{height} (limit 13 megapixels)",
         )
+    return width * height
 
 
 def predict_from_bytes(image_bytes: bytes):
@@ -248,10 +288,11 @@ async def predict(file: UploadFile = File(...), x_api_key: Optional[str] = Heade
     # Read at most one byte past the limit so an oversized upload is never
     # held in memory in full.
     image_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
-    validate_upload(image_bytes)
+    pixels = validate_upload(image_bytes)
     preds = await run_in_threadpool(predict_from_bytes, image_bytes)
     probs = {CLASS_NAMES[i]: float(preds[i]) for i in range(len(CLASS_NAMES))}
     top_class = CLASS_NAMES[int(np.argmax(preds))]
+    log_predict_memory(pixels)
 
     return JSONResponse({
         "predictions": probs,
