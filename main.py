@@ -34,7 +34,7 @@ CLASS_NAMES = ["No DR", "Mild", "Moderate", "Severe", "Proliferative"]
 # large photo needs several times its pixel count in RAM, and the target host
 # has 512 MB.
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
-MAX_PIXELS = 40_000_000
+MAX_PIXELS = 13_000_000
 # Allowance for multipart framing when judging the Content-Length header.
 MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
@@ -218,13 +218,13 @@ def validate_upload(image_bytes: bytes) -> None:
         with Image.open(io.BytesIO(image_bytes)) as im:  # reads the header, not the pixels
             width, height = im.size
     except Image.DecompressionBombError:
-        raise HTTPException(status_code=413, detail="Image too large (limit 40 megapixels)")
+        raise HTTPException(status_code=413, detail="Image too large (limit 13 megapixels)")
     except Exception:
         raise HTTPException(status_code=400, detail="Could not process image: not a valid image file")
     if width * height > MAX_PIXELS:
         raise HTTPException(
             status_code=413,
-            detail=f"Image too large: {width}x{height} (limit 40 megapixels)",
+            detail=f"Image too large: {width}x{height} (limit 13 megapixels)",
         )
 
 
