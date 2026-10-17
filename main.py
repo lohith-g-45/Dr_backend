@@ -1,3 +1,4 @@
+import io
 import os
 import sqlite3
 import json
@@ -12,6 +13,7 @@ from ai_edge_litert.interpreter import Interpreter
 from fastapi import FastAPI, Header, HTTPException, UploadFile, File
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from PIL import Image
 
 app = FastAPI()
 
@@ -27,6 +29,14 @@ MODEL_PATH = BASE_DIR / "model" / "dr_5class_v1_qwk0.80_f32.tflite"
 MODEL_INFO_FILE = "model/dr_5class_v1_qwk0.80.keras"
 MODEL_VERSION = "v1-qwk0.80"
 CLASS_NAMES = ["No DR", "Mild", "Moderate", "Severe", "Proliferative"]
+
+# Upload limits for /predict, checked before the image is decoded. Decoding a
+# large photo needs several times its pixel count in RAM, and the target host
+# has 512 MB.
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+MAX_PIXELS = 40_000_000
+# Allowance for multipart framing when judging the Content-Length header.
+MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
 # Record types the phone is allowed to sync (matches the app's 4 tables).
 ALLOWED_RECORD_TYPES = ("patient", "visit", "image", "diagnosis")
@@ -179,13 +189,54 @@ def preprocess_image(image_bytes, target_size=224):
 
 
 # ---------- Predict ----------
+@app.middleware("http")
+async def reject_oversized_predict(request, call_next):
+    """Refuse an obviously oversized /predict body from its Content-Length
+    header, before the multipart body is read. (Uploads sent without a
+    Content-Length are still caught by validate_upload.)"""
+    if request.method == "POST" and request.url.path == "/predict":
+        length = request.headers.get("content-length", "")
+        if length.isdigit() and int(length) > MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={"detail": f"File too large (limit {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)"},
+            )
+    return await call_next(request)
+
+
+def validate_upload(image_bytes: bytes) -> None:
+    """Cheap checks that run before any decoding or preprocessing: size in
+    bytes, then the pixel count read from the image header only."""
+    if len(image_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File too large (limit {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)",
+        )
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="Could not process image: empty file")
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as im:  # reads the header, not the pixels
+            width, height = im.size
+    except Image.DecompressionBombError:
+        raise HTTPException(status_code=413, detail="Image too large (limit 40 megapixels)")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not process image: not a valid image file")
+    if width * height > MAX_PIXELS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Image too large: {width}x{height} (limit 40 megapixels)",
+        )
+
+
 def predict_from_bytes(image_bytes: bytes):
     """Decode + preprocess + run the model, one request at a time."""
     with _inference_lock:
         try:
             input_tensor = preprocess_image(image_bytes)
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Could not process image: {e}")
+        except Exception:
+            # A header that parses but pixel data that does not (e.g. a
+            # truncated file). The library's own message is not shown to clients.
+            raise HTTPException(status_code=400, detail="Could not process image: not a valid image file")
         interpreter.set_tensor(_input_index, input_tensor)
         interpreter.invoke()
         return interpreter.get_tensor(_output_index)[0].copy()
@@ -194,7 +245,10 @@ def predict_from_bytes(image_bytes: bytes):
 @app.post("/predict")
 async def predict(file: UploadFile = File(...), x_api_key: Optional[str] = Header(None)):
     check_api_key(x_api_key)
-    image_bytes = await file.read()
+    # Read at most one byte past the limit so an oversized upload is never
+    # held in memory in full.
+    image_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    validate_upload(image_bytes)
     preds = await run_in_threadpool(predict_from_bytes, image_bytes)
     probs = {CLASS_NAMES[i]: float(preds[i]) for i in range(len(CLASS_NAMES))}
     top_class = CLASS_NAMES[int(np.argmax(preds))]
