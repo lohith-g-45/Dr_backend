@@ -38,18 +38,66 @@ CLASS_NAMES = ["No DR", "Mild", "Moderate", "Severe", "Proliferative"]
 # large photo needs several times its pixel count in RAM, and the target host
 # has 512 MB.
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
-MAX_PIXELS = 13_000_000
+MAX_PIXELS = 8_000_000
 # Allowance for multipart framing when judging the Content-Length header.
 MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
 # Record types the phone is allowed to sync (matches the app's 4 tables).
 ALLOWED_RECORD_TYPES = ("patient", "visit", "image", "diagnosis")
 
+# ---------- Memory logging (Linux only; silent where /proc is missing) ----------
+def read_proc_memory_mb(status_path: str = "/proc/self/status"):
+    """Return (current_rss_mb, peak_rss_mb) from VmRSS / VmHWM, or None when
+    the file is missing (Windows) or does not contain both fields."""
+    try:
+        with open(status_path, encoding="ascii", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    kib = {}
+    for line in text.splitlines():
+        key, _, rest = line.partition(":")
+        if key in ("VmRSS", "VmHWM"):
+            parts = rest.split()
+            if len(parts) >= 1 and parts[0].isdigit():
+                kib[key] = int(parts[0])
+    if "VmRSS" not in kib or "VmHWM" not in kib:
+        return None
+    return kib["VmRSS"] / 1024.0, kib["VmHWM"] / 1024.0
+
+
+def log_startup_memory(status_path: str = "/proc/self/status") -> None:
+    """One log line after the model has loaded. Never raises."""
+    try:
+        mem = read_proc_memory_mb(status_path)
+        if mem is None:
+            return
+        rss_mb, peak_mb = mem
+        _log.info("startup_mem rss_mb=%.1f peak_mb=%.1f", rss_mb, peak_mb)
+    except Exception:
+        pass
+
+
+def log_predict_memory(pixels: int, status_path: str = "/proc/self/status") -> None:
+    """One log line per successful /predict: image size in megapixels and the
+    process's current and peak resident memory. Carries no filename, image
+    content, key or patient data. Never raises."""
+    try:
+        mem = read_proc_memory_mb(status_path)
+        if mem is None:
+            return
+        rss_mb, peak_mb = mem
+        _log.info("predict_mem mp=%.2f rss_mb=%.1f peak_mb=%.1f", pixels / 1e6, rss_mb, peak_mb)
+    except Exception:
+        pass
+
+
 # ---------- Startup: load model once ----------
 interpreter = Interpreter(model_path=str(MODEL_PATH))
 interpreter.allocate_tensors()
 _input_index = interpreter.get_input_details()[0]["index"]
 _output_index = interpreter.get_output_details()[0]["index"]
+log_startup_memory()
 
 # A TFLite interpreter is not safe to share between threads, and each request
 # holds a decoded image in memory, so one prediction runs at a time.
@@ -208,40 +256,6 @@ async def reject_oversized_predict(request, call_next):
     return await call_next(request)
 
 
-def read_proc_memory_mb(status_path: str = "/proc/self/status"):
-    """Return (current_rss_mb, peak_rss_mb) from VmRSS / VmHWM, or None when
-    the file is missing (Windows) or does not contain both fields."""
-    try:
-        with open(status_path, encoding="ascii", errors="replace") as f:
-            text = f.read()
-    except OSError:
-        return None
-    kib = {}
-    for line in text.splitlines():
-        key, _, rest = line.partition(":")
-        if key in ("VmRSS", "VmHWM"):
-            parts = rest.split()
-            if len(parts) >= 1 and parts[0].isdigit():
-                kib[key] = int(parts[0])
-    if "VmRSS" not in kib or "VmHWM" not in kib:
-        return None
-    return kib["VmRSS"] / 1024.0, kib["VmHWM"] / 1024.0
-
-
-def log_predict_memory(pixels: int, status_path: str = "/proc/self/status") -> None:
-    """One log line per successful /predict: image size in megapixels and the
-    process's current and peak resident memory. Carries no filename, image
-    content, key or patient data. Never raises."""
-    try:
-        mem = read_proc_memory_mb(status_path)
-        if mem is None:
-            return
-        rss_mb, peak_mb = mem
-        _log.info("predict_mem mp=%.2f rss_mb=%.1f peak_mb=%.1f", pixels / 1e6, rss_mb, peak_mb)
-    except Exception:
-        pass
-
-
 def validate_upload(image_bytes: bytes) -> int:
     """Cheap checks that run before any decoding or preprocessing: size in
     bytes, then the pixel count read from the image header only. Returns the
@@ -257,13 +271,13 @@ def validate_upload(image_bytes: bytes) -> int:
         with Image.open(io.BytesIO(image_bytes)) as im:  # reads the header, not the pixels
             width, height = im.size
     except Image.DecompressionBombError:
-        raise HTTPException(status_code=413, detail="Image too large (limit 13 megapixels)")
+        raise HTTPException(status_code=413, detail="Image too large (limit 8 megapixels)")
     except Exception:
         raise HTTPException(status_code=400, detail="Could not process image: not a valid image file")
     if width * height > MAX_PIXELS:
         raise HTTPException(
             status_code=413,
-            detail=f"Image too large: {width}x{height} (limit 13 megapixels)",
+            detail=f"Image too large: {width}x{height} (limit 8 megapixels)",
         )
     return width * height
 
