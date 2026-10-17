@@ -223,9 +223,13 @@ def preprocess_image(image_bytes, target_size=224):
 
     gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
     _, thresh = cv2.threshold(gray, 10, 255, cv2.THRESH_BINARY)
-    coords = cv2.findNonZero(thresh)
-    if coords is not None:
-        x, y, w, h = cv2.boundingRect(coords)
+    del gray
+    # Same box as findNonZero + boundingRect, without building a point list of
+    # every non-black pixel (that list was the largest allocation). The mask
+    # gives (0, 0, 0, 0) when it is empty, where findNonZero gave None.
+    x, y, w, h = cv2.boundingRect(thresh)
+    del thresh
+    if w > 0 and h > 0:
         img = img[y:y+h, x:x+w]
 
     img = cv2.resize(img, (target_size, target_size))
