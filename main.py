@@ -1,14 +1,16 @@
 import os
 import sqlite3
 import json
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 import cv2
 import numpy as np
-import tensorflow as tf
+from ai_edge_litert.interpreter import Interpreter
 from fastapi import FastAPI, Header, HTTPException, UploadFile, File
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 app = FastAPI()
@@ -19,7 +21,10 @@ API_KEY = os.environ.get("DR_BACKEND_API_KEY")
 # which directory uvicorn is launched from.
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "sync_data.db"
-MODEL_PATH = BASE_DIR / "model" / "dr_5class_v1_qwk0.80.keras"
+MODEL_PATH = BASE_DIR / "model" / "dr_5class_v1_qwk0.80_f32.tflite"
+# /model-info keeps reporting the original model name so its output is unchanged
+# for existing clients; the file actually served is MODEL_PATH above.
+MODEL_INFO_FILE = "model/dr_5class_v1_qwk0.80.keras"
 MODEL_VERSION = "v1-qwk0.80"
 CLASS_NAMES = ["No DR", "Mild", "Moderate", "Severe", "Proliferative"]
 
@@ -27,7 +32,14 @@ CLASS_NAMES = ["No DR", "Mild", "Moderate", "Severe", "Proliferative"]
 ALLOWED_RECORD_TYPES = ("patient", "visit", "image", "diagnosis")
 
 # ---------- Startup: load model once ----------
-model = tf.keras.models.load_model(str(MODEL_PATH))
+interpreter = Interpreter(model_path=str(MODEL_PATH))
+interpreter.allocate_tensors()
+_input_index = interpreter.get_input_details()[0]["index"]
+_output_index = interpreter.get_output_details()[0]["index"]
+
+# A TFLite interpreter is not safe to share between threads, and each request
+# holds a decoded image in memory, so one prediction runs at a time.
+_inference_lock = threading.Lock()
 
 
 # ---------- API key check ----------
@@ -67,9 +79,8 @@ def health():
 @app.get("/model-info")
 def model_info(x_api_key: Optional[str] = Header(None)):
     check_api_key(x_api_key)
-    # Report the path relative to the project, not the server's absolute path.
     return {
-        "model_file": MODEL_PATH.relative_to(BASE_DIR).as_posix(),
+        "model_file": MODEL_INFO_FILE,
         "version": MODEL_VERSION,
     }
 
@@ -168,16 +179,23 @@ def preprocess_image(image_bytes, target_size=224):
 
 
 # ---------- Predict ----------
+def predict_from_bytes(image_bytes: bytes):
+    """Decode + preprocess + run the model, one request at a time."""
+    with _inference_lock:
+        try:
+            input_tensor = preprocess_image(image_bytes)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Could not process image: {e}")
+        interpreter.set_tensor(_input_index, input_tensor)
+        interpreter.invoke()
+        return interpreter.get_tensor(_output_index)[0].copy()
+
+
 @app.post("/predict")
 async def predict(file: UploadFile = File(...), x_api_key: Optional[str] = Header(None)):
     check_api_key(x_api_key)
     image_bytes = await file.read()
-    try:
-        input_tensor = preprocess_image(image_bytes)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Could not process image: {e}")
-
-    preds = model.predict(input_tensor)[0]
+    preds = await run_in_threadpool(predict_from_bytes, image_bytes)
     probs = {CLASS_NAMES[i]: float(preds[i]) for i in range(len(CLASS_NAMES))}
     top_class = CLASS_NAMES[int(np.argmax(preds))]
 
