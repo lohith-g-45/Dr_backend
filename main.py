@@ -1,8 +1,6 @@
 import io
 import logging
 import os
-import sqlite3
-import json
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +13,8 @@ from fastapi import FastAPI, Header, HTTPException, UploadFile, File
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from PIL import Image
+
+from sync_store import StorageRejected, StorageUnavailable, create_store
 
 app = FastAPI()
 
@@ -112,23 +112,19 @@ def check_api_key(x_api_key: Optional[str] = Header(None)):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
-# ---------- DB setup ----------
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS synced_records (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            record_type TEXT NOT NULL,
-            record_id INTEGER NOT NULL,
-            payload TEXT NOT NULL,
-            synced_at TEXT NOT NULL,
-            UNIQUE(record_type, record_id)
-        )
-    """)
-    conn.commit()
-    conn.close()
+# ---------- Sync storage ----------
+# SQLite file by default. When DATABASE_URL is set (a Postgres connection string, kept in
+# the host's environment settings and never written down anywhere else) the records go to
+# Postgres instead so they survive restarts. Postgres is only contacted when /sync or
+# /sync/status is used, so an unreachable database cannot stop the server from starting
+# and never affects /predict. The URL is never logged or returned.
+store = create_store(os.environ.get("DATABASE_URL"), DB_PATH)
+_log.info("sync_storage=%s", store.name)
 
-init_db()
+SYNC_UNAVAILABLE_DETAIL = "Sync storage is temporarily unavailable. Please try again later."
+# The phone stores 52-bit random ids; the database column is a signed 64-bit integer.
+MAX_RECORD_ID = 2**63 - 1
+MIN_RECORD_ID = -(2**63)
 
 
 # ---------- Health ----------
@@ -166,6 +162,8 @@ def validate_sync_records(records: list[dict]) -> None:
         rid = rec.get("record_id")
         if not isinstance(rid, int) or isinstance(rid, bool):
             errors.append({"index": i, "field": "record_id", "error": "must be an integer"})
+        elif not MIN_RECORD_ID <= rid <= MAX_RECORD_ID:
+            errors.append({"index": i, "field": "record_id", "error": "must fit in a signed 64-bit integer"})
         if not isinstance(rec.get("payload"), dict):
             errors.append({"index": i, "field": "payload", "error": "must be a JSON object"})
     if errors:
@@ -176,43 +174,28 @@ def validate_sync_records(records: list[dict]) -> None:
 def sync_records(records: list[dict], x_api_key: Optional[str] = Header(None)):
     check_api_key(x_api_key)
     validate_sync_records(records)
-    conn = sqlite3.connect(DB_PATH)
-    inserted, updated = 0, 0
-    now = datetime.now(timezone.utc).isoformat()
-    for rec in records:
-        rtype = rec["record_type"]
-        rid = rec["record_id"]
-        payload = json.dumps(rec["payload"])
-        existing = conn.execute(
-            "SELECT id FROM synced_records WHERE record_type=? AND record_id=?",
-            (rtype, rid)
-        ).fetchone()
-        if existing:
-            conn.execute(
-                "UPDATE synced_records SET payload=?, synced_at=? WHERE record_type=? AND record_id=?",
-                (payload, now, rtype, rid)
-            )
-            updated += 1
-        else:
-            conn.execute(
-                "INSERT INTO synced_records (record_type, record_id, payload, synced_at) VALUES (?, ?, ?, ?)",
-                (rtype, rid, payload, now)
-            )
-            inserted += 1
-    conn.commit()
-    conn.close()
+    now = datetime.now(timezone.utc)
+    try:
+        inserted, updated = store.upsert_records(records, now)
+    except StorageRejected:
+        raise HTTPException(status_code=422, detail=[{
+            "field": "payload",
+            "error": "contains data the database cannot store",
+        }])
+    except StorageUnavailable:
+        raise HTTPException(status_code=503, detail=SYNC_UNAVAILABLE_DETAIL, headers={"Retry-After": "60"})
     return {"inserted": inserted, "updated": updated, "total_received": len(records)}
 
 
 @app.get("/sync/status")
 def sync_status(x_api_key: Optional[str] = Header(None)):
     check_api_key(x_api_key)
-    conn = sqlite3.connect(DB_PATH)
-    rows = conn.execute(
-        "SELECT record_type, COUNT(*) FROM synced_records GROUP BY record_type"
-    ).fetchall()
-    conn.close()
-    return {r[0]: r[1] for r in rows}
+    try:
+        counts = store.counts()
+    except StorageUnavailable:
+        raise HTTPException(status_code=503, detail=SYNC_UNAVAILABLE_DETAIL, headers={"Retry-After": "60"})
+    # "storage" says where records go; no connection details are ever included.
+    return {"storage": store.name, **counts}
 
 
 # ---------- Preprocessing (must match training exactly) ----------
